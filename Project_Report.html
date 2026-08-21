@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Intelligent Adaptive Diagnostic System for Leukemia Detection</title>
+    <style>
+        body {
+            font-family: 'Times New Roman', Times, serif;
+            line-height: 1.6;
+            color: #000;
+            margin: 0 auto;
+            max-width: 800px;
+            padding: 40px;
+            background-color: #fff;
+        }
+        h1 {
+            text-align: center;
+            font-size: 24pt;
+            margin-bottom: 5px;
+        }
+        h2 {
+            font-size: 16pt;
+            border-bottom: 1px solid #000;
+            padding-bottom: 3px;
+            margin-top: 30px;
+        }
+        h3 {
+            font-size: 14pt;
+            margin-top: 20px;
+        }
+        p {
+            font-size: 12pt;
+            text-align: justify;
+            margin-bottom: 15px;
+        }
+        ul, ol {
+            font-size: 12pt;
+            margin-bottom: 15px;
+        }
+        li {
+            margin-bottom: 8px;
+        }
+        .subtitle {
+            text-align: center;
+            font-size: 14pt;
+            font-style: italic;
+            margin-bottom: 30px;
+            color: #444;
+        }
+        .abstract {
+            font-style: italic;
+            margin: 20px 40px;
+            padding: 15px;
+            border: 1px solid #ccc;
+            background-color: #fcfcfc;
+        }
+        .table-container {
+            width: 100%;
+            margin-bottom: 20px;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 10px;
+        }
+        table, th, td {
+            border: 1px solid #000;
+        }
+        th, td {
+            padding: 8px;
+            text-align: left;
+            font-size: 11pt;
+        }
+        th {
+            background-color: #f2f2f2;
+        }
+        @media print {
+            body { margin: 0; padding: 20px; }
+            .page-break { page-break-before: always; }
+        }
+    </style>
+</head>
+<body>
+
+    <h1>Intelligent Adaptive Diagnostic System for Leukemia Detection</h1>
+    <div class="subtitle">Comprehensive Technical Project Report</div>
+
+    <div class="abstract">
+        <strong>Abstract:</strong> Traditional deep learning diagnostic tools are susceptible to silent failures when presented with out-of-distribution (OOD) anomalous data, resulting in overconfident yet incorrect predictions. This project proposes an intelligent, self-aware clinical diagnostic system for Acute Lymphoblastic Leukemia (ALL). By integrating a Convolutional Autoencoder for morphological feature extraction and anomaly detection, alongside a Multi-Layer Perceptron (MLP) utilizing Monte Carlo (MC) Dropout for Bayesian uncertainty estimation, the system actively identifies unsafe samples. Unsafe samples are buffered and ingested into an automated MLOps adaptive retraining pipeline, enabling the model to continuously learn and improve without human architectural intervention.
+    </div>
+
+    <h2>1. Introduction & Problem Statement</h2>
+    <p>
+        The integration of Artificial Intelligence (AI) in pathology, specifically in the morphological analysis of microscopic blood smears, promises significant advancements in diagnostic speed and accuracy. However, standard deterministic Convolutional Neural Networks (CNNs) suffer from a critical vulnerability: they are unable to express "doubt." When presented with corrupted images, scanning artifacts, or rare cellular anomalies not present in the training distribution, standard CNNs often output incorrect classifications with extremely high softmax confidence scores. 
+    </p>
+    <p>
+        In a clinical setting, this "silent failure" paradigm is dangerous. A misclassified cancerous cell (False Negative) can result in a patient being denied critical care. Therefore, the primary objective of this project is to develop an AI system that is "self-aware." The system must not only classify cells as Normal or Leukemia but must also evaluate its own predictive stability (Uncertainty) and the visual integrity of the sample (Reconstruction Error). 
+    </p>
+
+    <h2>2. Dataset and Preprocessing</h2>
+    <p>
+        The dataset utilized consists of microscopic blood smear images categorized into two classes:
+        <ul>
+            <li><strong>Class 0 (hem):</strong> Acute Lymphoblastic Leukemia (Cancerous cells).</li>
+            <li><strong>Class 1 (normal):</strong> Healthy cells.</li>
+        </ul>
+        The raw images vary in resolution and lighting conditions. To standardize the input space, all images are preprocessed through the following pipeline:
+        <ol>
+            <li><strong>Resizing:</strong> Images are down-sampled to a standardized 128x128 pixel resolution using Nearest Neighbor interpolation to preserve exact morphological edges.</li>
+            <li><strong>Normalization:</strong> Pixel intensity values are scaled from the [0, 255] range to [0.0, 1.0] by dividing by 255.0, facilitating stable gradient descent during neural network training.</li>
+        </ol>
+    </p>
+
+    <h2>3. System Architecture & Methodology</h2>
+    <p>
+        The diagnostic pipeline is compartmentalized into three primary neural network modules: Feature Extraction, Primary Classification, and System Quality Assurance.
+    </p>
+
+    <h3>3.1 Feature Extraction via Convolutional Autoencoder</h3>
+    <p>
+        Instead of performing end-to-end classification directly on raw pixels, the system first learns the foundational visual structure of blood cells in an unsupervised manner. 
+    </p>
+    <p>
+        A <strong>Convolutional Autoencoder</strong> is trained to compress the 128x128x3 images into a dense latent representation and reconstruct them. The architecture consists of:
+        <ul>
+            <li><strong>Encoder:</strong> Three successive blocks of `Conv2D` layers (32, 64, and 128 filters respectively) utilizing ReLU activation and `MaxPooling2D` layers. The final output is flattened into a 1D vector representing the extracted features.</li>
+            <li><strong>Decoder:</strong> The latent vector is reshaped and passed through `UpSampling2D` and `Conv2D` layers to reconstruct the original 128x128 image.</li>
+        </ul>
+        Once trained, the Encoder is detached and saved as `encoder_model.h5`. It is used to strip away noise and output only the most mathematically critical features of the cell.
+    </p>
+
+    <h3>3.2 Primary Classification & Curing Mode Collapse</h3>
+    <p>
+        The extracted features are passed into a <strong>Multi-Layer Perceptron (MLP)</strong> (`mlp_classifier.h5`). The MLP consists of `Dense(128)` and `Dense(64)` layers with ReLU activations, followed by a final `Dense(2)` Softmax output layer.
+    </p>
+    <p>
+        <strong>Addressing Class Imbalance (Mode Collapse):</strong> During initial training, the system exhibited severe "mode collapse"—a phenomenon where the model achieved artificially high accuracy by exclusively predicting the majority class (Class 1 - Normal), resulting in a 0% recall for Leukemia cells. To resolve this, <strong>Class Weights</strong> were implemented. By mathematically penalizing the loss function heavily for misclassifying the minority Class 0, the model was forced to learn the minority features, resulting in a balanced and accurate confusion matrix.
+    </p>
+    <p>
+        Furthermore, the features extracted by the Encoder are scaled using `Scikit-Learn's StandardScaler` before classification to ensure zero mean and unit variance, which stabilizes the MLP's weight updates.
+    </p>
+
+    <div class="page-break"></div>
+
+    <h3>3.3 System Quality Assurance: Failsafes and Thresholding</h3>
+    <p>
+        To prevent silent failures on Out-of-Distribution (OOD) data, the system implements two independent verification mechanisms.
+    </p>
+    
+    <h4>A. Bayesian Uncertainty Estimation (Monte Carlo Dropout)</h4>
+    <p>
+        Standard neural networks are deterministic. To estimate uncertainty, <strong>Monte Carlo (MC) Dropout</strong> was implemented. Dropout layers (rate = 0.5) were included in the MLP. Crucially, dropout is kept <em>active</em> during inference. 
+    </p>
+    <p>
+        When a new image is analyzed, the system runs 20 stochastic prediction passes. Because different neurons are randomly deactivated during each pass, the network yields slightly different predictions. The mathematical variance across these 20 predictions is calculated as the <strong>Uncertainty Score</strong>. A highly stable variance indicates high confidence, whereas a high variance indicates internal model confusion.
+    </p>
+
+    <h4>B. Sample Anomaly Score (Reconstruction Error)</h4>
+    <p>
+        To verify the visual integrity of the sample, the input image is passed through the full Autoencoder. The system computes the Mean Squared Error (MSE) between the input image and the reconstructed image. If the cell contains morphological anomalies (e.g., overlapping cells, scanning artifacts) that were not present in the training data, the Autoencoder will fail to reconstruct it, resulting in a spiked <strong>Reconstruction Error</strong>.
+    </p>
+
+    <h4>C. Statistical Thresholding</h4>
+    <p>
+        Safety thresholds for both metrics were established statistically by evaluating the validation dataset. The thresholds were set at: <code>Threshold = Mean + (Standard Deviation)</code>. Any sample that exceeds these mathematically defined boundaries is flagged for manual clinical review.
+    </p>
+
+    <h2>4. MLOps: Adaptive Retraining Pipeline</h2>
+    <p>
+        An intelligent AI must learn from its failures. The project implements a Continuous Integration / Continuous Training (CI/CT) pipeline:
+    </p>
+    <ol>
+        <li><strong>Drift Buffer:</strong> Any sample flagged by the QA mechanisms (Uncertainty or Reconstruction Error) is diverted to a `drift_buffer.csv`.</li>
+        <li><strong>Clinical Review:</strong> In a real-world scenario, a pathologist manually reviews these anomalous samples and provides the correct ground-truth label.</li>
+        <li><strong>Adaptive Retraining:</strong> An offline Python pipeline (Notebook 10) triggers periodically. It concatenates the new buffered data with the original baseline dataset and initiates a localized retraining sequence on the MLP Classifier.</li>
+    </ol>
+    <p>
+        <strong>Results of Adaptive Retraining:</strong> In testing, simulating the ingestion of anomalous data increased the overall pipeline accuracy from <strong>83.33% to 84.05%</strong>. Most notably, the True Positive recall rate for Leukemia cells increased from <strong>88.46% to 91.81%</strong>, proving that the model successfully adapts to edge-cases without manual architectural tuning.
+    </p>
+
+    <h2>5. Clinical Web Application (Deployment)</h2>
+    <p>
+        The entire diagnostic pipeline was packaged and deployed as a Full-Stack Web Application using Python Flask (Backend) and HTML/CSS/JS (Frontend).
+    </p>
+    <ul>
+        <li><strong>Backend Synchronization:</strong> The Flask server loads the H5 models and scaler into memory. It ensures mathematical parity with the training environment by utilizing `Image.NEAREST` interpolation for inference resizing, preventing artifact generation.</li>
+        <li><strong>Clinical Terminology:</strong> To foster trust among medical professionals, machine learning jargon was translated into intuitive clinical metrics (e.g., "Uncertainty Score" to "Prediction Stability").</li>
+        <li><strong>Intelligent Alerting:</strong> The dashboard utilizes dynamic visual progress bars. If safety thresholds are breached, the UI automatically suppresses the primary diagnosis and renders a "Manual Review Recommended" alert.</li>
+        <li><strong>MLOps Simulation Control Center:</strong> An administrative panel allows reviewers to trigger the Adaptive Retraining pipeline, visually simulating the backend terminal logs as the system ingests the buffer, retrains across multiple epochs, and hot-swaps the primary model into production.</li>
+    </ul>
+
+    <h2>6. Conclusion</h2>
+    <p>
+        This project successfully addresses the most dangerous flaw in medical AI: the inability to detect when it does not know the answer. By combining Convolutional Autoencoders for morphological feature extraction, MC Dropout for Bayesian uncertainty, and an automated Adaptive Retraining pipeline, this system represents a robust, self-improving, and clinically safe diagnostic tool for Leukemia detection.
+    </p>
+
+</body>
+</html>

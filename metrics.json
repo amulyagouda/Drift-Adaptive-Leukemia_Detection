@@ -1,0 +1,11 @@
+{
+    "old_accuracy": 0.8332867913990506,
+    "new_accuracy": 0.8405473331471656,
+    "forgetting_measure": -0.007260541748114968,
+    "new_precision": 0.827873158972069,
+    "new_recall": 0.798695936964597,
+    "new_f1": 0.8102963809697699,
+    "mcnemar_pvalue": 0.03205434143058911,
+    "num_new_samples": 280,
+    "num_replay_samples": 352
+}
