@@ -64,11 +64,4 @@ pip install tensorflow flask numpy pillow scikit-learn gdown
 
 ---
 
-## 👥 Project Members
-* **Amulya G Gouda** (1mj23cs013@mvjce.edu.in)
-* **Anagha Shree G K** (1mj23cs014@mvjce.edu.in)
-* **D Neha** (1mj23cs041@mvjce.edu.in)
-* **Anushree D S** (1mj23cs018@mvjce.edu.in)
 
-### Under the Guidance of:
-* **Prof. Arfa Bhandari** (Asst. Professor, Dept. of CSE, MVJ College of Engineering)
