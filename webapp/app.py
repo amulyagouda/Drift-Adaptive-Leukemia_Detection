@@ -3,6 +3,7 @@ import io
 import csv
 import hashlib
 import threading
+import datetime
 import numpy as np
 import joblib
 from flask import Flask, request, jsonify, render_template
@@ -21,7 +22,9 @@ SCALER_PATH = os.path.join(BASE_DIR, "scaler.pkl")
 RECON_THRESH_PATH = os.path.join(BASE_DIR, "recon_threshold.npy")
 VAL_UNCERTAINTY_PATH = os.path.join(BASE_DIR, "val_uncertainty.npy")
 DRIFT_BUFFER_PATH = os.path.join(BASE_DIR, "drift_buffer.csv")
-MAX_DRIFT_BUFFER_SIZE = 500
+# Keep the demo buffer intentionally small. Set MAX_DRIFT_BUFFER_SIZE in the
+# environment to change the capacity without editing code.
+MAX_DRIFT_BUFFER_SIZE = max(1, int(os.environ.get("MAX_DRIFT_BUFFER_SIZE", "10")))
 
 print("Loading models... this might take a moment.")
 encoder = load_model(ENCODER_PATH)
@@ -45,6 +48,7 @@ def md5_pixel_hash(img_array):
 def ensure_buffer_file():
     if os.path.exists(DRIFT_BUFFER_PATH):
         return
+    os.makedirs(os.path.dirname(DRIFT_BUFFER_PATH), exist_ok=True)
     with open(DRIFT_BUFFER_PATH, "w", newline="", encoding="utf-8") as buffer:
         writer = csv.DictWriter(buffer, fieldnames=[
             "Sample_ID", "Image_MD5", "Drift_Score", "Uncertainty",
@@ -54,61 +58,60 @@ def ensure_buffer_file():
 
 
 def migrate_buffer():
-    """Add MD5 tracking fields to an older CSV without losing existing data."""
+    """Add tracking columns to older CSVs and enforce the configured capacity."""
     ensure_buffer_file()
     with open(DRIFT_BUFFER_PATH, "r", newline="", encoding="utf-8") as source:
         reader = csv.DictReader(source)
         rows = list(reader)
         old_fields = reader.fieldnames or []
 
-    required = {"Image_MD5", "Label", "Added_At"}
-    if required.issubset(set(old_fields)):
-        return
-
-    for index, row in enumerate(rows, start=1):
-        row.setdefault("Image_MD5", "")
-        row.setdefault("Label", "")
-        row.setdefault("Added_At", "")
-
     fields = ["Sample_ID", "Image_MD5", "Drift_Score", "Uncertainty",
               "Reconstruction_Error", "Label", "Added_At"]
+    for row in rows:
+        for field in fields:
+            row.setdefault(field, "")
+
+    # Keep the latest records so the demo remains bounded from startup onward.
+    rows = rows[-MAX_DRIFT_BUFFER_SIZE:]
+    if old_fields != fields or len(rows) != sum(1 for _ in rows):
+        # The length check is intentionally avoided below; rewrite unconditionally
+        # so legacy CSV columns and over-capacity files are normalized.
+        pass
     with open(DRIFT_BUFFER_PATH, "w", newline="", encoding="utf-8") as destination:
         writer = csv.DictWriter(destination, fieldnames=fields)
         writer.writeheader()
-        for row in rows:
-            writer.writerow({field: row.get(field, "") for field in fields})
+        writer.writerows({field: row.get(field, "") for field in fields} for row in rows)
 
 
 def buffer_contains(md5_hash):
     if not md5_hash:
         return False
     with open(DRIFT_BUFFER_PATH, "r", newline="", encoding="utf-8") as buffer:
-        reader = csv.DictReader(buffer)
-        return any(row.get("Image_MD5") == md5_hash for row in reader)
+        return any(row.get("Image_MD5") == md5_hash for row in csv.DictReader(buffer))
 
 
 def add_to_drift_buffer(img_array, uncertainty, recon_error, label):
     """Add an anomaly once. Hashes canonical model pixels, not uploaded file bytes."""
-    ensure_buffer_file()
-    migrate_buffer()
     image_md5 = md5_pixel_hash(img_array)
 
     with buffer_lock:
+        migrate_buffer()
         if buffer_contains(image_md5):
             return {"added": False, "duplicate": True, "image_md5": image_md5}
 
         with open(DRIFT_BUFFER_PATH, "r", newline="", encoding="utf-8") as source:
-            reader = csv.DictReader(source)
-            rows = list(reader)
+            rows = list(csv.DictReader(source))
 
-        sample_id = max([int(row["Sample_ID"]) for row in rows if row.get("Sample_ID", "").isdigit()] or [0]) + 1
+        sample_id = max(
+            [int(row["Sample_ID"]) for row in rows
+             if row.get("Sample_ID", "").isdigit()] or [0]
+        ) + 1
         drift_score = (
             float(uncertainty) / (float(uncertainty_threshold) + 1e-8)
             + float(recon_error) / (float(recon_threshold) + 1e-8)
         ) / 2.0
 
-        import datetime
-        row = {
+        rows.append({
             "Sample_ID": sample_id,
             "Image_MD5": image_md5,
             "Drift_Score": drift_score,
@@ -116,11 +119,8 @@ def add_to_drift_buffer(img_array, uncertainty, recon_error, label):
             "Reconstruction_Error": recon_error,
             "Label": label,
             "Added_At": datetime.datetime.now(datetime.timezone.utc).isoformat()
-        }
-
-        rows.append(row)
-        if len(rows) > MAX_DRIFT_BUFFER_SIZE:
-            rows = rows[-MAX_DRIFT_BUFFER_SIZE:]
+        })
+        rows = rows[-MAX_DRIFT_BUFFER_SIZE:]
 
         fields = ["Sample_ID", "Image_MD5", "Drift_Score", "Uncertainty",
                   "Reconstruction_Error", "Label", "Added_At"]
@@ -153,9 +153,10 @@ def index():
 
 @app.route('/api/buffer/status')
 def buffer_status():
-    ensure_buffer_file()
-    with open(DRIFT_BUFFER_PATH, "r", newline="", encoding="utf-8") as buffer:
-        row_count = max(sum(1 for _ in csv.DictReader(buffer)) - 0, 0)
+    with buffer_lock:
+        migrate_buffer()
+        with open(DRIFT_BUFFER_PATH, "r", newline="", encoding="utf-8") as buffer:
+            row_count = sum(1 for _ in csv.DictReader(buffer))
     return jsonify({"count": row_count, "max_size": MAX_DRIFT_BUFFER_SIZE})
 
 
@@ -169,8 +170,7 @@ def predict():
         return jsonify({'error': 'No file selected'}), 400
 
     try:
-        image_bytes = file.read()
-        image = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+        image = Image.open(io.BytesIO(file.read())).convert('RGB')
         image = image.resize((128, 128), resample=Image.NEAREST)
         img_array = img_to_array(image) / 255.0
         img_array = np.expand_dims(img_array, axis=0)
