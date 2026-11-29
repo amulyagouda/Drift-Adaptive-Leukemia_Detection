@@ -29,6 +29,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const versionTag = document.getElementById('version-tag');
     const bufferCount = document.querySelector('.status-circle');
 
+    // Show the live buffer count on the main screen as well as in the admin view.
+    let clinicalBufferCount = document.getElementById('clinical-buffer-count');
+    if (!clinicalBufferCount && clinicalView) {
+        const statusLine = document.createElement('p');
+        statusLine.className = 'metric-help';
+        statusLine.innerHTML = 'Drift buffer: <span id="clinical-buffer-count">Loading…</span>';
+        clinicalView.prepend(statusLine);
+        clinicalBufferCount = statusLine.querySelector('#clinical-buffer-count');
+    }
+
     let isAdminView = false;
     let latestMetrics = null;
 
@@ -51,9 +61,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const response = await fetch('/api/buffer/status');
             if (!response.ok) return;
             const status = await response.json();
-            bufferCount.textContent = `${status.count}/${status.max_size}`;
+            const countText = `${status.count}/${status.max_size}`;
+            if (bufferCount) bufferCount.textContent = countText;
+            if (clinicalBufferCount) clinicalBufferCount.textContent = countText;
         } catch (error) {
             console.error('Unable to load drift buffer status:', error);
+            if (clinicalBufferCount) clinicalBufferCount.textContent = 'Unavailable';
         }
     }
 
@@ -248,4 +261,6 @@ document.addEventListener('DOMContentLoaded', () => {
             else safeAlert.classList.remove('hidden');
         }, 600);
     }
+
+    refreshBufferStatus();
 });

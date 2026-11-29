@@ -13,8 +13,12 @@ from PIL import Image
 
 app = Flask(__name__)
 
-# Paths
-BASE_DIR = r"D:\Leukemia_Project"
+# Model artifacts live in the repository root by default. Override this for a
+# separate local model directory with LEUKEMIA_PROJECT_DIR.
+BASE_DIR = os.environ.get(
+    "LEUKEMIA_PROJECT_DIR",
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
+)
 ENCODER_PATH = os.path.join(BASE_DIR, "encoder_model.h5")
 AUTOENCODER_PATH = os.path.join(BASE_DIR, "autoencoder_model.h5")
 CLASSIFIER_PATH = os.path.join(BASE_DIR, "mlp_classifier.h5")
@@ -63,7 +67,6 @@ def migrate_buffer():
     with open(DRIFT_BUFFER_PATH, "r", newline="", encoding="utf-8") as source:
         reader = csv.DictReader(source)
         rows = list(reader)
-        old_fields = reader.fieldnames or []
 
     fields = ["Sample_ID", "Image_MD5", "Drift_Score", "Uncertainty",
               "Reconstruction_Error", "Label", "Added_At"]
@@ -73,10 +76,6 @@ def migrate_buffer():
 
     # Keep the latest records so the demo remains bounded from startup onward.
     rows = rows[-MAX_DRIFT_BUFFER_SIZE:]
-    if old_fields != fields or len(rows) != sum(1 for _ in rows):
-        # The length check is intentionally avoided below; rewrite unconditionally
-        # so legacy CSV columns and over-capacity files are normalized.
-        pass
     with open(DRIFT_BUFFER_PATH, "w", newline="", encoding="utf-8") as destination:
         writer = csv.DictWriter(destination, fieldnames=fields)
         writer.writeheader()
@@ -133,13 +132,19 @@ def add_to_drift_buffer(img_array, uncertainty, recon_error, label):
 
 
 def mc_dropout_predict(model, X, T=20):
-    preds = []
+    """Return mean probabilities and predictive variance across dropout passes.
+
+    The saved validation uncertainty values and threshold are based on the
+    mean class-wise variance, not predictive entropy. Keeping these definitions
+    aligned prevents normal samples from being falsely flagged as uncertain.
+    """
+    predictions = []
     for _ in range(T):
-        preds.append(model(X, training=True))
-    preds = np.array(preds)
-    mean_prediction = preds.mean(axis=0)
-    entropy = -np.sum(mean_prediction * np.log(mean_prediction + 1e-10), axis=1)
-    return mean_prediction, entropy
+        predictions.append(model(X, training=True).numpy())
+    predictions = np.stack(predictions, axis=0)
+    mean_prediction = predictions.mean(axis=0)
+    variance_prediction = predictions.var(axis=0)
+    return mean_prediction, variance_prediction
 
 
 ensure_buffer_file()
@@ -171,7 +176,9 @@ def predict():
 
     try:
         image = Image.open(io.BytesIO(file.read())).convert('RGB')
-        image = image.resize((128, 128), resample=Image.NEAREST)
+        # Match Keras ImageDataGenerator's default bilinear resize behavior.
+        resampling = getattr(Image, "Resampling", Image).BILINEAR
+        image = image.resize((128, 128), resample=resampling)
         img_array = img_to_array(image) / 255.0
         img_array = np.expand_dims(img_array, axis=0)
 
@@ -179,15 +186,18 @@ def predict():
         features = features.reshape(features.shape[0], -1)
         features_scaled = scaler.transform(features)
 
-        mean_pred, entropy_pred = mc_dropout_predict(classifier, features_scaled, T=20)
+        mean_pred, variance_pred = mc_dropout_predict(classifier, features_scaled, T=20)
         class_idx = int(np.argmax(mean_pred[0]))
         confidence = float(np.max(mean_pred[0]))
-        uncertainty = float(entropy_pred[0])
+        uncertainty = float(np.mean(variance_pred[0]))
         diagnosis = "Normal" if class_idx == 1 else "Leukemia (HEM)"
 
         reconstructed = autoencoder.predict(img_array)
         recon_error = float(np.mean(np.square(img_array - reconstructed)))
-        is_anomaly = bool(recon_error > recon_threshold or uncertainty > uncertainty_threshold)
+        is_anomaly = bool(
+            recon_error > float(recon_threshold)
+            or uncertainty > float(uncertainty_threshold)
+        )
 
         buffer_result = {"added": False, "duplicate": False}
         if is_anomaly:
