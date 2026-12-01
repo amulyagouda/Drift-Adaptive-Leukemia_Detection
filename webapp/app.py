@@ -1,214 +1,221 @@
-import os
-import io
 import csv
+import datetime as dt
 import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
 import threading
-import datetime
-import numpy as np
+from pathlib import Path
+
 import joblib
-from flask import Flask, request, jsonify, render_template
+import numpy as np
+from flask import Flask, jsonify, render_template, request
+from PIL import Image
 from tensorflow.keras.models import load_model
 from tensorflow.keras.preprocessing.image import img_to_array
-from PIL import Image
 
 app = Flask(__name__)
-
-# Paths
-BASE_DIR = r"D:\Leukemia_Project"
-ENCODER_PATH = os.path.join(BASE_DIR, "encoder_model.h5")
-AUTOENCODER_PATH = os.path.join(BASE_DIR, "autoencoder_model.h5")
-CLASSIFIER_PATH = os.path.join(BASE_DIR, "mlp_classifier.h5")
-SCALER_PATH = os.path.join(BASE_DIR, "scaler.pkl")
-RECON_THRESH_PATH = os.path.join(BASE_DIR, "recon_threshold.npy")
-VAL_UNCERTAINTY_PATH = os.path.join(BASE_DIR, "val_uncertainty.npy")
-DRIFT_BUFFER_PATH = os.path.join(BASE_DIR, "drift_buffer.csv")
-# Keep the demo buffer intentionally small. Set MAX_DRIFT_BUFFER_SIZE in the
-# environment to change the capacity without editing code.
-MAX_DRIFT_BUFFER_SIZE = max(1, int(os.environ.get("MAX_DRIFT_BUFFER_SIZE", "10")))
+ROOT_DIR = Path(__file__).resolve().parents[1]
+MODEL_DIR = Path(os.environ.get("LEUKEMIA_MODEL_DIR", ROOT_DIR))
+ENCODER_PATH = MODEL_DIR / "encoder_model.h5"
+AUTOENCODER_PATH = MODEL_DIR / "autoencoder_model.h5"
+CLASSIFIER_PATH = MODEL_DIR / "mlp_classifier.h5"
+SCALER_PATH = MODEL_DIR / "scaler.pkl"
+RECON_THRESH_PATH = MODEL_DIR / "recon_threshold.npy"
+VAL_UNCERTAINTY_PATH = MODEL_DIR / "val_uncertainty.npy"
+DRIFT_BUFFER_PATH = Path(os.environ.get("DRIFT_BUFFER_PATH", MODEL_DIR / "drift_buffer.csv"))
+IMAGE_BUFFER_DIR = DRIFT_BUFFER_PATH.parent / "drift_buffer_images"
+METRICS_PATH = MODEL_DIR / "metrics.json"
+MAX_DRIFT_BUFFER_SIZE = max(1, int(os.environ.get("MAX_DRIFT_BUFFER_SIZE", "1000")))
+BUFFER_FIELDS = ["Sample_ID", "Image_MD5", "Image_Path", "Drift_Score", "Uncertainty",
+                 "Reconstruction_Error", "Label", "Label_Verified", "Added_At"]
+buffer_lock = threading.Lock()
+retraining_lock = threading.Lock()
 
 print("Loading models... this might take a moment.")
-encoder = load_model(ENCODER_PATH)
-autoencoder = load_model(AUTOENCODER_PATH)
-classifier = load_model(CLASSIFIER_PATH)
+encoder = load_model(str(ENCODER_PATH), compile=False)
+autoencoder = load_model(str(AUTOENCODER_PATH), compile=False)
+classifier = load_model(str(CLASSIFIER_PATH), compile=False)
 scaler = joblib.load(SCALER_PATH)
-
-recon_threshold = np.load(RECON_THRESH_PATH)
-val_uncertainty = np.load(VAL_UNCERTAINTY_PATH)
-uncertainty_threshold = np.mean(val_uncertainty) + np.std(val_uncertainty)
-buffer_lock = threading.Lock()
-print(f"Thresholds Loaded. Recon: {recon_threshold:.4f}, Uncertainty: {uncertainty_threshold:.4f}")
+recon_threshold = float(np.asarray(np.load(RECON_THRESH_PATH)).squeeze())
+val_uncertainty = np.asarray(np.load(VAL_UNCERTAINTY_PATH), dtype=np.float64)
+# Training artifacts store MC-dropout predictive variance. Keep inference on the
+# same scale; entropy (used previously) has a different range and flagged nearly all inputs.
+uncertainty_threshold = float(np.mean(val_uncertainty) + np.std(val_uncertainty))
+print(f"Thresholds Loaded. Recon: {recon_threshold:.4f}, Uncertainty: {uncertainty_threshold:.6f}")
 
 
 def md5_pixel_hash(img_array):
-    """Hash canonical 128x128 RGB pixels after preprocessing/resizing."""
-    pixel_bytes = np.ascontiguousarray(img_array, dtype=np.float32).tobytes()
-    return hashlib.md5(pixel_bytes).hexdigest()
-
-
-def ensure_buffer_file():
-    if os.path.exists(DRIFT_BUFFER_PATH):
-        return
-    os.makedirs(os.path.dirname(DRIFT_BUFFER_PATH), exist_ok=True)
-    with open(DRIFT_BUFFER_PATH, "w", newline="", encoding="utf-8") as buffer:
-        writer = csv.DictWriter(buffer, fieldnames=[
-            "Sample_ID", "Image_MD5", "Drift_Score", "Uncertainty",
-            "Reconstruction_Error", "Label", "Added_At"
-        ])
-        writer.writeheader()
+    """Stable hash of the normalized, resized RGB model input."""
+    return hashlib.md5(np.ascontiguousarray(img_array, dtype=np.float32).tobytes()).hexdigest()
 
 
 def migrate_buffer():
-    """Add tracking columns to older CSVs and enforce the configured capacity."""
-    ensure_buffer_file()
-    with open(DRIFT_BUFFER_PATH, "r", newline="", encoding="utf-8") as source:
-        reader = csv.DictReader(source)
-        rows = list(reader)
-        old_fields = reader.fieldnames or []
-
-    fields = ["Sample_ID", "Image_MD5", "Drift_Score", "Uncertainty",
-              "Reconstruction_Error", "Label", "Added_At"]
+    DRIFT_BUFFER_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if not DRIFT_BUFFER_PATH.exists():
+        with DRIFT_BUFFER_PATH.open("w", newline="", encoding="utf-8") as f:
+            csv.DictWriter(f, fieldnames=BUFFER_FIELDS).writeheader()
+        return
+    with DRIFT_BUFFER_PATH.open("r", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    # Deduplicate legacy rows too, retaining the newest occurrence.
+    unique = {}
     for row in rows:
-        for field in fields:
-            row.setdefault(field, "")
-
-    # Keep the latest records so the demo remains bounded from startup onward.
-    rows = rows[-MAX_DRIFT_BUFFER_SIZE:]
-    if old_fields != fields or len(rows) != sum(1 for _ in rows):
-        # The length check is intentionally avoided below; rewrite unconditionally
-        # so legacy CSV columns and over-capacity files are normalized.
-        pass
-    with open(DRIFT_BUFFER_PATH, "w", newline="", encoding="utf-8") as destination:
-        writer = csv.DictWriter(destination, fieldnames=fields)
+        image_hash = row.get("Image_MD5", "")
+        if image_hash:
+            unique[image_hash] = row
+    rows = list(unique.values())[-MAX_DRIFT_BUFFER_SIZE:]
+    with DRIFT_BUFFER_PATH.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=BUFFER_FIELDS)
         writer.writeheader()
-        writer.writerows({field: row.get(field, "") for field in fields} for row in rows)
-
-
-def buffer_contains(md5_hash):
-    if not md5_hash:
-        return False
-    with open(DRIFT_BUFFER_PATH, "r", newline="", encoding="utf-8") as buffer:
-        return any(row.get("Image_MD5") == md5_hash for row in csv.DictReader(buffer))
+        writer.writerows({field: row.get(field, "") for field in BUFFER_FIELDS} for row in rows)
 
 
 def add_to_drift_buffer(img_array, uncertainty, recon_error, label):
-    """Add an anomaly once. Hashes canonical model pixels, not uploaded file bytes."""
-    image_md5 = md5_pixel_hash(img_array)
-
+    image_hash = md5_pixel_hash(img_array)
     with buffer_lock:
         migrate_buffer()
-        if buffer_contains(image_md5):
-            return {"added": False, "duplicate": True, "image_md5": image_md5}
-
-        with open(DRIFT_BUFFER_PATH, "r", newline="", encoding="utf-8") as source:
-            rows = list(csv.DictReader(source))
-
-        sample_id = max(
-            [int(row["Sample_ID"]) for row in rows
-             if row.get("Sample_ID", "").isdigit()] or [0]
-        ) + 1
-        drift_score = (
-            float(uncertainty) / (float(uncertainty_threshold) + 1e-8)
-            + float(recon_error) / (float(recon_threshold) + 1e-8)
-        ) / 2.0
-
-        rows.append({
-            "Sample_ID": sample_id,
-            "Image_MD5": image_md5,
-            "Drift_Score": drift_score,
-            "Uncertainty": uncertainty,
-            "Reconstruction_Error": recon_error,
-            "Label": label,
-            "Added_At": datetime.datetime.now(datetime.timezone.utc).isoformat()
-        })
+        with DRIFT_BUFFER_PATH.open("r", newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        if any(row.get("Image_MD5") == image_hash for row in rows):
+            return {"added": False, "duplicate": True, "image_md5": image_hash}
+        IMAGE_BUFFER_DIR.mkdir(parents=True, exist_ok=True)
+        image_path = IMAGE_BUFFER_DIR / f"{image_hash}.npy"
+        # Persist the actual canonical image; a hash/metadata-only CSV cannot support retraining.
+        np.save(image_path, np.asarray(img_array, dtype=np.float32))
+        sample_id = max([int(r["Sample_ID"]) for r in rows if r.get("Sample_ID", "").isdigit()] or [0]) + 1
+        drift_score = (float(uncertainty) / (uncertainty_threshold + 1e-8)
+                       + float(recon_error) / (recon_threshold + 1e-8)) / 2.0
+        rows.append({"Sample_ID": sample_id, "Image_MD5": image_hash,
+                     "Image_Path": str(image_path), "Drift_Score": drift_score,
+                     "Uncertainty": float(uncertainty), "Reconstruction_Error": float(recon_error),
+                     "Label": label, "Label_Verified": "false",
+                     "Added_At": dt.datetime.now(dt.timezone.utc).isoformat()})
         rows = rows[-MAX_DRIFT_BUFFER_SIZE:]
-
-        fields = ["Sample_ID", "Image_MD5", "Drift_Score", "Uncertainty",
-                  "Reconstruction_Error", "Label", "Added_At"]
-        with open(DRIFT_BUFFER_PATH, "w", newline="", encoding="utf-8") as destination:
-            writer = csv.DictWriter(destination, fieldnames=fields)
+        with DRIFT_BUFFER_PATH.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=BUFFER_FIELDS)
             writer.writeheader()
             writer.writerows(rows)
-
-    return {"added": True, "duplicate": False, "image_md5": image_md5}
-
-
-def mc_dropout_predict(model, X, T=20):
-    preds = []
-    for _ in range(T):
-        preds.append(model(X, training=True))
-    preds = np.array(preds)
-    mean_prediction = preds.mean(axis=0)
-    entropy = -np.sum(mean_prediction * np.log(mean_prediction + 1e-10), axis=1)
-    return mean_prediction, entropy
+    return {"added": True, "duplicate": False, "image_md5": image_hash}
 
 
-ensure_buffer_file()
+def mc_dropout_predict(model, features, runs=30):
+    predictions = np.asarray([model(features, training=True).numpy() for _ in range(runs)])
+    mean_prediction = predictions.mean(axis=0)
+    # Match the variance statistic and units used to create val_uncertainty.npy.
+    uncertainty = np.mean(np.var(predictions, axis=0), axis=1)
+    return mean_prediction, uncertainty
+
+
 migrate_buffer()
 
 
-@app.route('/')
+@app.route("/")
 def index():
-    return render_template('index.html')
+    return render_template("index.html")
 
 
-@app.route('/api/buffer/status')
+@app.route("/api/buffer/status")
 def buffer_status():
     with buffer_lock:
         migrate_buffer()
-        with open(DRIFT_BUFFER_PATH, "r", newline="", encoding="utf-8") as buffer:
-            row_count = sum(1 for _ in csv.DictReader(buffer))
-    return jsonify({"count": row_count, "max_size": MAX_DRIFT_BUFFER_SIZE})
+        with DRIFT_BUFFER_PATH.open("r", newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+    return jsonify({"count": len(rows), "max_size": MAX_DRIFT_BUFFER_SIZE,
+                    "verified_count": sum(r.get("Label_Verified", "").lower() == "true" for r in rows)})
 
 
-@app.route('/api/predict', methods=['POST'])
-def predict():
-    if 'file' not in request.files:
-        return jsonify({'error': 'No file uploaded'}), 400
+@app.route("/api/buffer/<image_hash>/label", methods=["POST"])
+def verify_buffer_label(image_hash):
+    """Record a human-reviewed ground-truth label; predictions are never training labels by default."""
+    data = request.get_json(silent=True) or {}
+    label = data.get("label")
+    if label not in ("Normal", "Leukemia (HEM)"):
+        return jsonify({"error": "label must be 'Normal' or 'Leukemia (HEM)'"}), 400
+    with buffer_lock:
+        migrate_buffer()
+        with DRIFT_BUFFER_PATH.open("r", newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        matches = [row for row in rows if row.get("Image_MD5") == image_hash]
+        if not matches:
+            return jsonify({"error": "buffered image not found"}), 404
+        for row in matches:
+            row["Label"] = label
+            row["Label_Verified"] = "true"
+        with DRIFT_BUFFER_PATH.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=BUFFER_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+    return jsonify({"verified": True, "image_md5": image_hash, "label": label})
 
-    file = request.files['file']
-    if file.filename == '':
-        return jsonify({'error': 'No file selected'}), 400
 
+@app.route("/api/retraining/metrics")
+def retraining_metrics():
+    if not METRICS_PATH.exists():
+        return jsonify({"error": "No evaluated retraining metrics are available yet."}), 404
     try:
-        image = Image.open(io.BytesIO(file.read())).convert('RGB')
+        with METRICS_PATH.open(encoding="utf-8") as f:
+            return jsonify(json.load(f))
+    except (OSError, json.JSONDecodeError) as exc:
+        return jsonify({"error": f"Unable to read metrics: {exc}"}), 500
+
+
+@app.route("/api/retraining/run", methods=["POST"])
+def run_retraining():
+    global classifier
+    if not retraining_lock.acquire(blocking=False):
+        return jsonify({"error": "Retraining is already running."}), 409
+    try:
+        env = os.environ.copy()
+        env["LEUKEMIA_MODEL_DIR"] = str(MODEL_DIR)
+        env["DRIFT_BUFFER_PATH"] = str(DRIFT_BUFFER_PATH)
+        result = subprocess.run([sys.executable, str(ROOT_DIR / "adaptive_retraining.py")],
+                                cwd=str(ROOT_DIR), env=env, capture_output=True,
+                                text=True, timeout=int(env.get("RETRAINING_TIMEOUT", "3600")))
+        if result.returncode:
+            return jsonify({"error": result.stderr[-4000:] or result.stdout[-4000:]}), 400
+        classifier = load_model(str(MODEL_DIR / "mlp_classifier_adaptive.h5"), compile=False)
+        with METRICS_PATH.open(encoding="utf-8") as f:
+            metrics = json.load(f)
+        return jsonify({"message": "Retraining and held-out evaluation completed.",
+                        "logs": result.stdout[-4000:], "metrics": metrics})
+    except subprocess.TimeoutExpired:
+        return jsonify({"error": "Retraining timed out; no model was activated."}), 504
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+    finally:
+        retraining_lock.release()
+
+
+@app.route("/api/predict", methods=["POST"])
+def predict():
+    if "file" not in request.files or not request.files["file"].filename:
+        return jsonify({"error": "No image file selected."}), 400
+    try:
+        image = Image.open(io.BytesIO(request.files["file"].read())).convert("RGB")
         image = image.resize((128, 128), resample=Image.NEAREST)
-        img_array = img_to_array(image) / 255.0
-        img_array = np.expand_dims(img_array, axis=0)
-
-        features = encoder.predict(img_array)
-        features = features.reshape(features.shape[0], -1)
+        image_array = img_to_array(image) / 255.0
+        batch = np.expand_dims(image_array, axis=0)
+        features = encoder.predict(batch, verbose=0).reshape(1, -1)
         features_scaled = scaler.transform(features)
-
-        mean_pred, entropy_pred = mc_dropout_predict(classifier, features_scaled, T=20)
+        mean_pred, uncertainty_values = mc_dropout_predict(classifier, features_scaled)
         class_idx = int(np.argmax(mean_pred[0]))
         confidence = float(np.max(mean_pred[0]))
-        uncertainty = float(entropy_pred[0])
+        uncertainty = float(uncertainty_values[0])
         diagnosis = "Normal" if class_idx == 1 else "Leukemia (HEM)"
-
-        reconstructed = autoencoder.predict(img_array)
-        recon_error = float(np.mean(np.square(img_array - reconstructed)))
+        reconstructed = autoencoder.predict(batch, verbose=0)
+        recon_error = float(np.mean(np.square(batch - reconstructed)))
         is_anomaly = bool(recon_error > recon_threshold or uncertainty > uncertainty_threshold)
-
-        buffer_result = {"added": False, "duplicate": False}
-        if is_anomaly:
-            buffer_result = add_to_drift_buffer(
-                img_array[0], uncertainty, recon_error, diagnosis
-            )
-
-        return jsonify({
-            'diagnosis': diagnosis,
-            'confidence': confidence,
-            'uncertainty': uncertainty,
-            'uncertainty_threshold': float(uncertainty_threshold),
-            'recon_error': recon_error,
-            'recon_threshold': float(recon_threshold),
-            'is_anomaly': is_anomaly,
-            'buffer': buffer_result
-        })
-
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        buffer_result = add_to_drift_buffer(image_array, uncertainty, recon_error, diagnosis) if is_anomaly else {"added": False, "duplicate": False}
+        return jsonify({"diagnosis": diagnosis, "confidence": confidence,
+                        "uncertainty": uncertainty, "uncertainty_threshold": uncertainty_threshold,
+                        "recon_error": recon_error, "recon_threshold": recon_threshold,
+                        "is_anomaly": is_anomaly, "buffer": buffer_result})
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
 
 
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000)
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
