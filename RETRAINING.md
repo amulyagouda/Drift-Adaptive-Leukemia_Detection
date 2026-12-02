@@ -2,14 +2,14 @@
 
 The web app measures Monte Carlo-dropout predictive variance using the same statistic used to generate `val_uncertainty.npy`; entropy and variance are not interchangeable, and comparing those different scales can cause ordinary images to be flagged as uncertain.
 
-If `recon_threshold.npy` is missing, startup now attempts to calculate the threshold from baseline images under `data/raw/fold_1` (model-directory first, then repository root). It uses the Notebook 06 rule: mean per-image reconstruction MSE plus two standard deviations, then saves the result to `LEUKEMIA_MODEL_DIR/recon_threshold.npy`. If your dataset is stored elsewhere, either run Notebook 06 and place its `recon_threshold.npy` in the model directory, or set a calibrated value in PowerShell before starting the app:
+If `recon_threshold.npy` is missing, startup tries to calculate the threshold from baseline images, first from `LEUKEMIA_DATA_DIR`, then the historical notebook location `D:\Leukemia_Project\data\raw\fold_1`, and finally repository-relative `data/raw/fold_1` locations. It uses Notebook 06's rule: mean per-image reconstruction MSE plus two standard deviations, then saves the result under `LEUKEMIA_MODEL_DIR`. If your dataset is elsewhere, set the path in PowerShell before starting the app:
 
 ```powershell
-$env:LEUKEMIA_RECON_THRESHOLD = "0.01176333"
-python webapp/app.py
+$env:LEUKEMIA_DATA_DIR = "D:\path\to\data\raw\fold_1"
+python app.py
 ```
 
-Replace that example with the threshold printed by Notebook 06 for your model. Do not copy the example blindly if your model/dataset has changed.
+Alternatively, run Notebook 06 and place its `recon_threshold.npy` in the model directory, or set `LEUKEMIA_RECON_THRESHOLD` to the calibrated value printed by Notebook 06. The example value previously printed in this project's notebook was `0.011763330549001694`; only use it if the autoencoder and data preprocessing match that calibration.
 
 Flagged inputs are stored as canonical normalized image arrays as well as in `drift_buffer.csv`. Canonical pixel hashes prevent duplicate entries, including during legacy-buffer migration. A buffered prediction is **not** treated as ground truth: retraining only consumes a sample after a reviewer sets its verified label. Use `POST /api/buffer/<image_md5>/label` with JSON `{"label":"Normal"}` or `{"label":"Leukemia (HEM)"}` after review.
 

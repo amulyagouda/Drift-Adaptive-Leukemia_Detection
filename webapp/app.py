@@ -42,12 +42,7 @@ scaler = joblib.load(SCALER_PATH)
 
 
 def load_or_calculate_reconstruction_threshold():
-    """Load the model's threshold, or calibrate it on available baseline images.
-
-    Calibration follows Notebook 06: mean per-image MSE + 2 standard deviations.
-    Set LEUKEMIA_RECON_THRESHOLD to provide a previously calibrated value when
-    the baseline image directory is stored elsewhere/not available at startup.
-    """
+    """Load threshold or calibrate on baseline images using Notebook 06's MSE rule."""
     configured = os.environ.get("LEUKEMIA_RECON_THRESHOLD")
     if configured:
         try:
@@ -61,13 +56,26 @@ def load_or_calculate_reconstruction_threshold():
     if RECON_THRESH_PATH.is_file():
         return float(np.asarray(np.load(RECON_THRESH_PATH)).squeeze())
 
-    validation_dirs = [MODEL_DIR / "data" / "raw" / "fold_1",
-                       ROOT_DIR / "data" / "raw" / "fold_1"]
-    validation_dir = next((path for path in validation_dirs if path.is_dir()), None)
+    # The notebooks historically stored the dataset outside this repository.
+    # Allow an explicit location, then check the old project location used by
+    # this project's notebooks, followed by repo-relative defaults.
+    candidates = []
+    configured_data_dir = os.environ.get("LEUKEMIA_DATA_DIR")
+    if configured_data_dir:
+        data_dir = Path(configured_data_dir)
+        candidates.extend([data_dir, data_dir / "fold_1", data_dir / "data" / "raw" / "fold_1"])
+    candidates.extend([
+        Path(r"D:\Leukemia_Project\data\raw\fold_1"),
+        MODEL_DIR / "data" / "raw" / "fold_1",
+        ROOT_DIR / "data" / "raw" / "fold_1",
+    ])
+    validation_dir = next((path for path in dict.fromkeys(candidates) if path.is_dir()), None)
     if validation_dir is None:
+        attempted = ", ".join(str(path) for path in dict.fromkeys(candidates))
         raise FileNotFoundError(
-            f"Missing reconstruction threshold: {RECON_THRESH_PATH}. No baseline images were found. "
-            "Run Notebook 06 and save recon_threshold.npy in LEUKEMIA_MODEL_DIR, "
+            f"Missing reconstruction threshold: {RECON_THRESH_PATH}. No baseline images found. "
+            f"Checked: {attempted}. Set LEUKEMIA_DATA_DIR to the validation image folder, "
+            "run Notebook 06 and place recon_threshold.npy in LEUKEMIA_MODEL_DIR, "
             "or set LEUKEMIA_RECON_THRESHOLD to the calibrated value printed by Notebook 06."
         )
 
