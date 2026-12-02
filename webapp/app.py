@@ -39,7 +39,78 @@ encoder = load_model(str(ENCODER_PATH), compile=False)
 autoencoder = load_model(str(AUTOENCODER_PATH), compile=False)
 classifier = load_model(str(CLASSIFIER_PATH), compile=False)
 scaler = joblib.load(SCALER_PATH)
-recon_threshold = float(np.asarray(np.load(RECON_THRESH_PATH)).squeeze())
+
+
+def load_or_calculate_reconstruction_threshold():
+    """Load the model's threshold, or calibrate it on available baseline images.
+
+    Calibration follows Notebook 06: mean per-image MSE + 2 standard deviations.
+    Set LEUKEMIA_RECON_THRESHOLD to provide a previously calibrated value when
+    the baseline image directory is stored elsewhere/not available at startup.
+    """
+    configured = os.environ.get("LEUKEMIA_RECON_THRESHOLD")
+    if configured:
+        try:
+            threshold = float(configured)
+        except ValueError as exc:
+            raise RuntimeError("LEUKEMIA_RECON_THRESHOLD must be a numeric MSE threshold.") from exc
+        if not np.isfinite(threshold) or threshold <= 0:
+            raise RuntimeError("LEUKEMIA_RECON_THRESHOLD must be a finite positive value.")
+        return threshold
+
+    if RECON_THRESH_PATH.is_file():
+        return float(np.asarray(np.load(RECON_THRESH_PATH)).squeeze())
+
+    validation_dirs = [MODEL_DIR / "data" / "raw" / "fold_1",
+                       ROOT_DIR / "data" / "raw" / "fold_1"]
+    validation_dir = next((path for path in validation_dirs if path.is_dir()), None)
+    if validation_dir is None:
+        raise FileNotFoundError(
+            f"Missing reconstruction threshold: {RECON_THRESH_PATH}. No baseline images were found. "
+            "Run Notebook 06 and save recon_threshold.npy in LEUKEMIA_MODEL_DIR, "
+            "or set LEUKEMIA_RECON_THRESHOLD to the calibrated value printed by Notebook 06."
+        )
+
+    supported = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+    image_paths = [path for path in validation_dir.rglob("*") if path.suffix.lower() in supported]
+    if not image_paths:
+        raise FileNotFoundError(
+            f"No supported validation images found under {validation_dir}; "
+            "run Notebook 06 or set LEUKEMIA_RECON_THRESHOLD."
+        )
+
+    errors = []
+    batch = []
+    for path in image_paths:
+        try:
+            with Image.open(path) as source:
+                image = source.convert("RGB").resize((128, 128), resample=Image.NEAREST)
+                batch.append(img_to_array(image) / 255.0)
+        except (OSError, ValueError) as exc:
+            print(f"Skipping unreadable calibration image {path}: {exc}")
+            continue
+        if len(batch) == 32:
+            pixels = np.asarray(batch, dtype=np.float32)
+            reconstructed = autoencoder.predict(pixels, verbose=0)
+            errors.extend(np.mean(np.square(pixels - reconstructed), axis=(1, 2, 3)).tolist())
+            batch.clear()
+    if batch:
+        pixels = np.asarray(batch, dtype=np.float32)
+        reconstructed = autoencoder.predict(pixels, verbose=0)
+        errors.extend(np.mean(np.square(pixels - reconstructed), axis=(1, 2, 3)).tolist())
+    if not errors:
+        raise RuntimeError(f"Could not calculate reconstruction threshold from images in {validation_dir}.")
+
+    threshold = float(np.mean(errors) + 2.0 * np.std(errors))
+    if not np.isfinite(threshold) or threshold <= 0:
+        raise RuntimeError("Calculated reconstruction threshold is invalid; check the autoencoder and validation images.")
+    RECON_THRESH_PATH.parent.mkdir(parents=True, exist_ok=True)
+    np.save(RECON_THRESH_PATH, np.asarray(threshold, dtype=np.float32))
+    print(f"Calculated reconstruction threshold from {len(errors)} baseline images and saved to {RECON_THRESH_PATH}.")
+    return threshold
+
+
+recon_threshold = load_or_calculate_reconstruction_threshold()
 val_uncertainty = np.asarray(np.load(VAL_UNCERTAINTY_PATH), dtype=np.float64)
 # Training artifacts store MC-dropout predictive variance. Keep inference on the
 # same scale; entropy (used previously) has a different range and flagged nearly all inputs.
@@ -60,7 +131,6 @@ def migrate_buffer():
         return
     with DRIFT_BUFFER_PATH.open("r", newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
-    # Deduplicate legacy rows too, retaining the newest occurrence.
     unique = {}
     for row in rows:
         image_hash = row.get("Image_MD5", "")
@@ -83,7 +153,6 @@ def add_to_drift_buffer(img_array, uncertainty, recon_error, label):
             return {"added": False, "duplicate": True, "image_md5": image_hash}
         IMAGE_BUFFER_DIR.mkdir(parents=True, exist_ok=True)
         image_path = IMAGE_BUFFER_DIR / f"{image_hash}.npy"
-        # Persist the actual canonical image; a hash/metadata-only CSV cannot support retraining.
         np.save(image_path, np.asarray(img_array, dtype=np.float32))
         sample_id = max([int(r["Sample_ID"]) for r in rows if r.get("Sample_ID", "").isdigit()] or [0]) + 1
         drift_score = (float(uncertainty) / (uncertainty_threshold + 1e-8)
@@ -104,7 +173,6 @@ def add_to_drift_buffer(img_array, uncertainty, recon_error, label):
 def mc_dropout_predict(model, features, runs=30):
     predictions = np.asarray([model(features, training=True).numpy() for _ in range(runs)])
     mean_prediction = predictions.mean(axis=0)
-    # Match the variance statistic and units used to create val_uncertainty.npy.
     uncertainty = np.mean(np.var(predictions, axis=0), axis=1)
     return mean_prediction, uncertainty
 
@@ -129,7 +197,6 @@ def buffer_status():
 
 @app.route("/api/buffer/<image_hash>/label", methods=["POST"])
 def verify_buffer_label(image_hash):
-    """Record a human-reviewed ground-truth label; predictions are never training labels by default."""
     data = request.get_json(silent=True) or {}
     label = data.get("label")
     if label not in ("Normal", "Leukemia (HEM)"):
